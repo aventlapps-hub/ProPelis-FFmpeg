@@ -1,9 +1,6 @@
 name: ProPelis - Compilar audio FFmpeg
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/propelis-ffmpeg.yml'
 permissions:
   contents: read
 jobs:
@@ -22,12 +19,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Preparar SDK Android y sdkmanager
+        uses: android-actions/setup-android@v4.0.4
+        with:
+          accept-android-sdk-licenses: 'true'
+          log-accepted-android-sdk-licenses: 'false'
+          packages: 'platform-tools'
       - name: Instalar herramientas Android
         shell: bash
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?SDK no encontrado}}"
+          command -v sdkmanager
+          sdkmanager --version
           sdkmanager --sdk_root="$SDK" "platforms;android-35" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
+          test -x "$SDK/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          test -x "$SDK/build-tools/$BUILD_TOOLS/d8"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
       - name: Obtener fuentes oficiales y compilar audio para cuatro arquitecturas
