@@ -1,0 +1,108 @@
+name: ProPelis - Compilar audio FFmpeg
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/propelis-ffmpeg.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MEDIA3_VERSION: '1.5.1'
+      FFMPEG_VERSION: 'n6.0.1'
+      NDK_VERSION: '26.1.10909125'
+      CMAKE_VERSION: '3.22.1'
+      BUILD_TOOLS: '35.0.0'
+    steps:
+      - name: Preparar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Instalar herramientas Android
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?SDK no encontrado}}"
+          sdkmanager --sdk_root="$SDK" "platforms;android-35" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+      - name: Obtener fuentes oficiales y compilar audio para cuatro arquitecturas
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git clone --depth 1 --branch "$MEDIA3_VERSION" https://github.com/androidx/media.git media
+          git clone --depth 1 --branch "$FFMPEG_VERSION" https://github.com/FFmpeg/FFmpeg.git ffmpeg
+          MODULE="$RUNNER_TEMP/media/libraries/decoder_ffmpeg/src/main"
+          ln -s "$RUNNER_TEMP/ffmpeg" "$MODULE/jni/ffmpeg"
+          cd "$MODULE/jni"
+          bash build_ffmpeg.sh "$MODULE" "$ANDROID_HOME/ndk/$NDK_VERSION" linux-x86_64 23 \
+            ac3 eac3 dca truehd mlp aac mp3 mp2 mp1 flac opus vorbis alac amrnb amrwb pcm_mulaw pcm_alaw
+          NM="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          for ABI in armeabi-v7a arm64-v8a x86 x86_64; do
+            "$NM" --defined-only "$RUNNER_TEMP/ffmpeg/android-libs/$ABI/libavcodec.a" > "$RUNNER_TEMP/symbols-$ABI.txt"
+            for CODEC in ac3 eac3 dca truehd aac; do
+              grep -E "[[:space:]]ff_${CODEC}_decoder$" "$RUNNER_TEMP/symbols-$ABI.txt"
+            done
+          done
+      - name: Construir extension Media3 1.5.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/media"
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
+          cat >> libraries/decoder_ffmpeg/build.gradle <<EOF
+          android {
+              ndkVersion '$NDK_VERSION'
+              externalNativeBuild.cmake.version = '$CMAKE_VERSION'
+              defaultConfig {
+                  ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64' }
+              }
+          }
+          EOF
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :lib-decoder-ffmpeg:assembleRelease
+      - name: Verificar AAR, JNI y preparar DEX
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/resultado"
+          mkdir -p "$OUT/dex"
+          AAR=$(find "$RUNNER_TEMP/media" -type f -path '*/outputs/aar/*' -name '*ffmpeg*release.aar' -print -quit)
+          test -n "$AAR"
+          cp "$AAR" "$OUT/media3-decoder-ffmpeg-1.5.1.aar"
+          unzip -p "$AAR" classes.jar > "$OUT/classes.jar"
+          jar tf "$OUT/classes.jar" > "$OUT/java-classes.txt"
+          grep -Fx 'androidx/media3/decoder/ffmpeg/FfmpegAudioRenderer.class' "$OUT/java-classes.txt"
+          grep -Fx 'androidx/media3/decoder/ffmpeg/FfmpegLibrary.class' "$OUT/java-classes.txt"
+          javap -classpath "$OUT/classes.jar" androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer > "$OUT/renderer-api.txt"
+          unzip -q "$AAR" 'jni/*' -d "$OUT"
+          for ABI in armeabi-v7a arm64-v8a x86 x86_64; do
+            test -s "$OUT/jni/$ABI/libffmpegJNI.so"
+            readelf -h "$OUT/jni/$ABI/libffmpegJNI.so" >> "$OUT/elf-info.txt"
+            readelf -d "$OUT/jni/$ABI/libffmpegJNI.so" >> "$OUT/elf-info.txt"
+          done
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/d8" --release --min-api 23 --lib "$ANDROID_HOME/platforms/android-35/android.jar" --output "$OUT/dex" "$OUT/classes.jar"
+          test -s "$OUT/dex/classes.dex"
+          {
+            echo "Media3: $MEDIA3_VERSION $(git -C "$RUNNER_TEMP/media" rev-parse HEAD)"
+            echo "FFmpeg: $FFMPEG_VERSION $(git -C "$RUNNER_TEMP/ffmpeg" rev-parse HEAD)"
+            echo "NDK: $NDK_VERSION; min API 23"
+            echo "Fuentes: https://github.com/androidx/media y https://github.com/FFmpeg/FFmpeg"
+            echo "Audio: AC3 EAC3 DTS TrueHD AAC MP3 MP2 MP1 FLAC Opus Vorbis ALAC AMR PCM"
+            echo "Compilacion y contenido verificados; reproduccion en dispositivos pendiente."
+          } > "$OUT/BUILD_INFO.txt"
+          cp "$RUNNER_TEMP/media/LICENSE" "$OUT/LICENSE-Media3.txt"
+          cp "$RUNNER_TEMP/ffmpeg/COPYING.LGPLv2.1" "$OUT/LICENSE-FFmpeg.txt"
+          (cd "$OUT" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - name: Descargar resultado compilado
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProPelis-FFmpeg-Media3-1.5.1
+          path: resultado/
+          if-no-files-found: error
+          retention-days: 14
